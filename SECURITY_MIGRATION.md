@@ -1,5 +1,27 @@
 # Secret-file migration — read before pulling
 
+> ## ⚠️ SUPERSEDED — do not follow the runbook below
+>
+> The untrack step (commit `f34a91c`) was **reverted** on the owner's explicit
+> instruction. All 21 credential files are tracked again, byte-identical to
+> `main`, so a plain `git pull` leaves them untouched.
+>
+> **You do NOT need to run `backup_secrets.sh` / `restore_secrets.sh`.** Nothing
+> gets deleted, no userbot signs out, `config.validate()` keeps passing.
+>
+> The scripts and the runbook below are left in the tree on purpose, in case the
+> untrack is ever attempted again. Treat everything below this banner as
+> *conditional* — it only applies if `f34a91c` is re-applied without a
+> follow-up re-add.
+>
+> What has **not** changed: the credentials are still in git history in
+> plaintext, and the owner has chosen to accept that risk on a private repo
+> (0 forks, 0 watchers). No rotation, no `git filter-repo`. If this repo is ever
+> made public, forked, or shared with anyone, that decision has to be revisited
+> *before* it happens — not after.
+
+---
+
 **21 credential files are tracked in this repository.** The PR that untracks
 them is safe *if you follow the order below*. Done in the wrong order it signs
 out every userbot and stops the management bot from starting.
