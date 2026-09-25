@@ -93,6 +93,26 @@ class Config:
     CONNECTION_POOL_SIZE: int = _int("SUPREME_CONNECTION_POOL_SIZE", 32)
     GET_UPDATES_POOL_SIZE: int = _int("SUPREME_GET_UPDATES_POOL_SIZE", 16)
 
+    # Concurrent setChatTitle streams per bot, per NC chat.
+    #
+    # One loop per bot issues one rename at a time and then waits out the
+    # round trip, so that bot's ceiling is 1/RTT renames per second no matter
+    # how fast the CPU or the fleet is. At a realistic 50-150ms Bot API round
+    # trip that is roughly 7-20 renames/sec per bot, and nothing in the code
+    # can raise it - the loop is idle, waiting on the network.
+    #
+    # Firing several renames concurrently does raise it, because the waits
+    # overlap: K streams gives ~K/RTT. Titles are position-independent (each
+    # stream pulls the next frame from a shared counter), so the chat still
+    # cycles the full frame list, just faster.
+    #
+    # Applied ONLY when the tenant has not configured a delay. An operator who
+    # sets delay=1s is asking for one rename per second and getting K would
+    # silently multiply their intent; at delay=0 they are asking for maximum
+    # speed, which is what this delivers. Telegram's own 429/RetryAfter is
+    # still honoured per stream, so back-pressure from Telegram caps it.
+    NC_STREAMS: int = max(1, _int("SUPREME_NC_STREAMS", 4))
+
     # ---- deliberately NOT cached: tier lookups ----
     # A TTL cache on tiers.tier() was considered and rejected on measurement.
     # tier() costs 10.9us for 3 SQLite reads (WAL + 64MB page cache + mmap).

@@ -207,11 +207,12 @@ def main():
                        test_multi_user, test_sharding, test_hosted_flags,
                        test_nc_worker, test_ai_session,
                        test_mgmt_host_routing, test_database_multiprocess,
-                       test_duplicate_host, test_token_redaction)
+                       test_duplicate_host, test_token_redaction,
+                       test_nc_streams)
     modules = (test_commands, test_connect_flow, test_logging, test_multi_user,
                test_sharding, test_hosted_flags, test_nc_worker, test_ai_session,
                test_mgmt_host_routing, test_database_multiprocess,
-               test_duplicate_host, test_token_redaction)
+               test_duplicate_host, test_token_redaction, test_nc_streams)
     runner = unittest.TextTestRunner(stream=open(os.devnull, "w"), verbosity=0)
     suite = unittest.TestSuite(
         unittest.defaultTestLoader.loadTestsFromModule(m) for m in modules)
