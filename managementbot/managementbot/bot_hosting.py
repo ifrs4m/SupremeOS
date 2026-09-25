@@ -16,6 +16,7 @@ from telegram.error import InvalidToken, TelegramError
 from config import config
 from hosted_bots import core
 from hosted_bots.app import build_app
+from shard.topology import ShardPlan, discover_host_tokens, tokens_for_shard
 from tiers import bot_limit, is_premium
 
 logger = logging.getLogger("supreme.host.manager")
@@ -37,12 +38,63 @@ def looks_like_token(text: str) -> bool:
     return bool(TOKEN_RE.fullmatch((text or "").strip()))
 
 
+def duplicate_host_message(held_by, requester, username: str = "") -> str:
+    """What a user is told when the bot they tried to host is already hosted.
+
+    Shared by single-process mode (``BotHostManager``) and sharded mode
+    (``RemoteBotHost``) so the wording cannot drift between them.
+
+    Telegram permits exactly one getUpdates poller per bot token. A second
+    host does not just fail on its own — the API answers 409 Conflict to both,
+    so the duplicate silently breaks the bot that was already working. That is
+    why this refuses instead of quietly unhosting the existing one: an
+    automatic takeover would let anyone who obtains a token kick its real owner
+    offline. The current holder's identity is deliberately not disclosed.
+    """
+    name = f"@{username}" if username else "this bot"
+    try:
+        same = int(held_by) == int(requester)
+    except (TypeError, ValueError):
+        same = False
+    if same:
+        return (f"⚠️ {name} is **already hosted on your account** and running.\n\n"
+                "A bot token can only be connected in one place at a time — "
+                "hosting it again would make Telegram return 409 Conflict to "
+                "both copies and the bot would stop responding.\n\n"
+                "Nothing to do: it is already live. Use **/mybots** to see it, "
+                "/restart to reconnect it, or /unhost to remove it first if "
+                "you want to host it somewhere else.")
+    return (f"⛔ {name} is **already hosted on another account**, so it cannot "
+            "be added here.\n\n"
+            "Telegram allows only one live connection per bot token. If this "
+            "one were hosted twice, the API would reject *both* with 409 "
+            "Conflict and the bot that is currently working would go silent — "
+            "so the existing host is left untouched rather than taken over.\n\n"
+            "If this is your bot: unhost it from the account that currently "
+            "holds it (or ask that owner to), then try again. If you believe "
+            "someone hosted your bot without permission, rotate the token in "
+            "@BotFather — /revoke — and contact support.")
+
+
 class BotHostManager:
-    def __init__(self, db=None):
+    """Runs the tenant-hosted polling bots owned by THIS shard.
+
+    ``shard_index`` / ``shard_count`` default to a single shard, which is
+    byte-for-byte the old single-process behaviour — every token is owned by
+    this manager. Under sharding each process runs one manager holding only
+    the tokens whose ``owner_id`` maps to its index (see shard/topology.py
+    for why the shard key must be the owner and not the token).
+    """
+
+    def __init__(self, db=None, shard_index: int = 0, shard_count: int = 1,
+                 shard_map=None):
         self.apps = []
         self.tokens = []
         self.owners = {}          # token -> owner_id
         self.running = False
+        self.shard_index = max(0, int(shard_index))
+        self.shard_count = max(1, int(shard_count))
+        self.plan = ShardPlan(self.shard_count, shard_map)
         if db is not None:
             core.DB = db
 
@@ -50,38 +102,35 @@ class BotHostManager:
     # token discovery (hardcoded env + extra_bots.txt + cloned_bots.json)
     # ------------------------------------------------------------------ #
     def load_tokens(self):
-        tokens = []
-        for raw in os.environ.get("BOT_TOKENS", "").split(","):
-            t = raw.strip()
-            if t and t not in tokens:
-                tokens.append(t)
-        if os.path.exists(EXTRA_BOTS_FILE):
-            with open(EXTRA_BOTS_FILE, encoding="utf-8") as f:
-                for line in f:
-                    t = line.strip()
-                    if t and t not in tokens:
-                        tokens.append(t)
-        self.owners = {}          # everyone not in clones owns their token
-        try:
-            if os.path.exists(CLONED_BOTS_FILE):
-                with open(CLONED_BOTS_FILE, encoding="utf-8") as f:
-                    data = json.load(f)
-                for record in data.get("bots", []):
-                    token = str(record.get("token", "")).strip()
-                    owner_id = int(record.get("owner_id", 0))
-                    if token and owner_id:
-                        if token not in tokens:
-                            tokens.append(token)
-                        self.owners[token] = owner_id
-        except (OSError, ValueError, TypeError, json.JSONDecodeError) as e:
-            logger.error("could not load cloned bots: %s", type(e).__name__)
-        # The management bot already polls the lead token — hosting it here
-        # too would create two competing pollers. Only re-add it when a
-        # cloned_bots.json record explicitly assigns an owner.
-        if config.BOT_TOKEN in tokens and config.BOT_TOKEN not in self.owners:
-            tokens.remove(config.BOT_TOKEN)
-        self.tokens = tokens
-        return tokens
+        """Discover the fleet, then keep only this shard's slice.
+
+        Discovery (env ``BOT_TOKENS`` → ``extra_bots.txt`` →
+        ``cloned_bots.json``) lives in ``shard.topology`` so the supervisor
+        can compute the same view before any worker imports telegram libs.
+
+        ``self.owners`` / ``self.tokens`` are SHARD-LOCAL: this process only
+        ever polls or accounts for the tenants it owns. Fleet-wide totals
+        (the ``MAX_CLONED_BOTS`` ceiling, the mybots dashboard) are the
+        lead's job — ``remote_host.RemoteBotHost`` aggregates across shards.
+        Keeping the local view local is what makes ``start_multi``'s
+        per-tenant fan-out correct: every bot it iterates is in this process.
+        """
+        all_tokens, all_owners = discover_host_tokens(config.OWNER_ID)
+        self.owners = dict(all_owners)
+
+        mine = tokens_for_shard(all_tokens, all_owners, self.plan,
+                                self.shard_index, config.OWNER_ID,
+                                lead_token=config.BOT_TOKEN)
+        # Drop owners whose bots all live in another shard, so local
+        # accounting (clone ceiling, tenant list) matches what we poll.
+        self.owners = {t: o for t, o in all_owners.items() if t in mine}
+        self.tokens = mine
+        if self.shard_count > 1:
+            logger.info("shard %d/%d: hosting %d of %d fleet tokens "
+                        "(%d tenants)", self.shard_index, self.shard_count,
+                        len(mine), len(all_tokens),
+                        len(set(self.owners.values()) | {config.OWNER_ID}))
+        return mine
 
     # ------------------------------------------------------------------ #
     # tenants
@@ -91,13 +140,28 @@ class BotHostManager:
 
     @property
     def tenant_count(self) -> int:
-        return len(set(self.owners.values()) | {config.OWNER_ID})
+        return len(self.tenant_ids())
 
     def tenant_bot_count(self, owner_id) -> int:
         return len(core.tenant_bots(owner_id))
 
     def tenant_ids(self) -> list:
-        return sorted(set(self.owners.values()) | {config.OWNER_ID})
+        """Tenants THIS shard hosts.
+
+        In single-shard mode the platform owner is always included (that is
+        the historical behaviour: unowned tokens in ``extra_bots.txt`` /
+        ``BOT_TOKENS`` default to them). Under sharding the owner is only
+        included if their tokens actually hash to this index — otherwise
+        every shard would run ``core.restore_active(OWNER_ID)`` and
+        recreate the owner's persisted loops in processes that hold none of
+        their bots.
+        """
+        ids = set(self.owners.values())
+        if self.shard_count <= 1:
+            ids.add(config.OWNER_ID)
+        elif self.plan.owns(config.OWNER_ID, self.shard_index) and self.tokens:
+            ids.add(config.OWNER_ID)
+        return sorted(ids)
 
     # ------------------------------------------------------------------ #
     # lifecycle
@@ -182,6 +246,32 @@ class BotHostManager:
         core.BOT_OWNERS.clear()
         core.TENANT_TASKS.clear()
         self.running = False
+
+    def is_token_hosted(self, token) -> bool:
+        """True if this token is already hosted here.
+
+        Mirrors ``RemoteBotHost.is_token_hosted`` (which answers fleet-wide
+        from the shard snapshot) so callers can pre-check a duplicate without
+        caring which mode they are in.
+        """
+        tok = str(token or "").strip()
+        if not tok:
+            return False
+        return tok in self.tokens or tok.lower() in {
+            str(t).lower() for t in self.tokens}
+
+    def tenant_task_summary(self, owner_id) -> list:
+        """Active hosted loops for one tenant, as (feature, chat_id, count).
+
+        Mirrors ``RemoteBotHost.tenant_task_summary`` so callers can go through
+        ``self.host`` without caring whether they are in the lead process
+        talking to a shard over IPC, or in single-process mode reading local
+        state. Reading ``hosted_bots.core`` directly only works in the latter.
+        """
+        try:
+            return list(core.tenant_task_summary(owner_id))
+        except Exception:
+            return []
 
     def status_lines(self) -> list:
         out = []
@@ -401,7 +491,16 @@ class BotHostManager:
             return False, ("invalid token format — expected "
                            "123456789:AA..."), None
         if token in self.tokens:
-            return False, "bot already hosted and running", None
+            # Say why, and say what to do. The previous message ("bot already
+            # hosted and running") did not distinguish "this is your own bot,
+            # it is fine" from "someone else holds this token", and users
+            # responded to both by retrying until Telegram rate-limited them.
+            app = self._app_for_token(token)
+            uname = ""
+            if app is not None:
+                uname = core.safe_bot_username(getattr(app, "bot", None)) or ""
+            return False, duplicate_host_message(
+                self.owners.get(token), owner_id, uname), None
         if len(self.owners) >= MAX_CLONED_BOTS:
             return False, f"clone limit reached ({MAX_CLONED_BOTS})", None
         limit = bot_limit(core.DB, owner_id)

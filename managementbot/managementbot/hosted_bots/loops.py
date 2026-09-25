@@ -75,6 +75,23 @@ def _is_fatal_loop_err(e):
 # ---------------------------------------------------------------------- #
 # NC master loop (MAX SPEED — zero artificial pause, never stops)
 # ---------------------------------------------------------------------- #
+def _error_backoff(consecutive_errors: int) -> float:
+    """Failure-only wait for NC/spam loops: 0.5s doubling to a 30s ceiling.
+
+    Deliberately NOT applied to the success path — that stays at whatever speed
+    Telegram accepts, with no floor and no throttle. This exists only so a loop
+    whose every call is failing does not spin at full API rate (which burns CPU
+    in the shard and gets the bot rate-limited or banned), and so the operator
+    gets a log line explaining why it slowed down.
+
+    ``consecutive_errors`` is reset by the caller on the first success, so a
+    loop that recovers immediately returns to zero-delay pacing.
+    """
+    if consecutive_errors <= 0:
+        return 0.0
+    return min(30.0, 0.5 * (2 ** min(consecutive_errors - 1, 6)))
+
+
 async def nc_master_loop(bot, chat_id, titles, delay=0.0):
     # pre-trim all titles once (saves repeated slicing + handles long user text)
     titles = [_trim_title(t) for t in titles]
@@ -82,22 +99,44 @@ async def nc_master_loop(bot, chat_id, titles, delay=0.0):
     if n == 0:
         return
     i = 0
+    # Success path pacing. delay<=0 means "as fast as Telegram accepts" and
+    # gets NO extra sleep: `await bot.set_chat_title(...)` already suspends on
+    # network I/O and yields to the loop, so the `asyncio.sleep(0)` this used
+    # to do unconditionally was a second, entirely redundant event-loop
+    # round-trip per rename. Removing it is a pure win at delay=0 and changes
+    # nothing when an operator has configured a real delay.
+    pace = delay if delay and delay > 0 else 0.0
+    errors = 0
     while True:
         try:
             title = titles[i % n]
             await bot.set_chat_title(chat_id, title)
             i += 1
-            await asyncio.sleep(delay)
+            errors = 0
+            if pace:
+                await asyncio.sleep(pace)
         except asyncio.CancelledError:
             break
         except RetryAfter as e:
+            # Telegram's own back-pressure. Honoring it is not throttling — it
+            # is the difference between a 429 and a temporarily limited bot.
             await asyncio.sleep(core._flood_wait(e))
             _log("nc", f"flood chat={chat_id} rate-aware wait")
-        except (TimedOut, NetworkError):
-            await asyncio.sleep(delay)
+        except (TimedOut, NetworkError) as e:
+            errors += 1
+            await asyncio.sleep(_error_backoff(errors))
         except Exception as e:
+            # A permanent failure (bot demoted, chat deleted, title rejected)
+            # used to spin here at full speed with delay=0: no log line, no
+            # slowdown, just an account burning API calls until Telegram
+            # limited it. Back off on failure only — a healthy worker never
+            # reaches this branch, so max-speed NC is unaffected.
+            errors += 1
             i += 1
-            await asyncio.sleep(delay)
+            if errors in (1, 5, 25) or errors % 100 == 0:
+                _log("nc", f"chat={chat_id} failing {errors}x in a row: "
+                           f"{type(e).__name__}: {e}")
+            await asyncio.sleep(_error_backoff(errors))
 
 
 def _log(tag: str, msg: str):
