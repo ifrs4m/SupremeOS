@@ -1,0 +1,17 @@
+[96m███████╗██╗   ██╗██████╗ ██████╗ ███████╗███╗   ███╗███████╗[0m
+[96m██╔════╝██║   ██║██╔══██╗██╔══██╗██╔════╝████╗ ████║██╔════╝[0m
+[96m███████╗██║   ██║██████╔╝██████╔╝█████╗  ██╔████╔██║█████╗  [0m
+[96m╚════██║██║   ██║██╔═══╝ ██╔══██╗██╔══╝  ██║╚██╔╝██║██╔══╝  [0m
+[96m███████║╚██████╔╝██║     ██████╔╝███████╗██║ ╚═╝ ██║███████╗[0m
+[96m╚══════╝ ╚═════╝ ╚═╝     ╚═════╝ ╚══════╝╚═╝     ╚═╝╚══════╝[0m
+[93mMulti-user userbot platform — one bot, many accounts[0m
+
+2026-08-16 14:24:41,287 [INFO]- supreme.ffmpeg: ffmpeg available (.\ffmpeg.EXE)
+2026-08-16 14:24:41,302 [INFO]- supreme.manager: USER:8909423329 session found, restoring
+2026-08-16 14:24:41,303 [INFO]- supreme.manager: Restore done: 1 instances (0 need authorization)
+2026-08-16 14:24:43,304 [INFO]- supreme.manager: USER:8909423329 registered 9 modules
+2026-08-16 14:24:43,305 [INFO]- supreme.manager: USER:8909423329 online as Rose
+2026-08-16 14:24:46,926 [INFO]- telegram.ext.Application: Application started
+2026-08-16 14:24:47,119 [INFO]- supreme.mgmt: Management bot online
+2026-08-16 14:24:47,121 [ERROR]- supreme.host.manager: no hosted bot tokens found
+2026-08-16 14:24:47,121 [INFO]- supreme.main: SUPREME online — 1 accounts managed, 0 hosted bots
