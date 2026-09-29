@@ -28,7 +28,6 @@ from config import config
 from logger import get_logger
 from modules.state import UserState
 from session_manager import delete_session, session_path_for, temp_dir_for
-from shard.topology import ShardPlan
 from task_manager import TaskManager
 
 logger = get_logger("supreme.manager")
@@ -341,8 +340,7 @@ class UserbotManager:
     """owner_id -> UserbotInstance. Owns restore, lifecycle, supervision."""
 
     def __init__(self, db, notifier=None, supervisor_interval: float = 30.0,
-                 client_factory=None, backoff_base=None, backoff_max=None,
-                 shard_index: int = 0, shard_count: int = 1, shard_map=None):
+                 client_factory=None, backoff_base=None, backoff_max=None):
         self.db = db
         self.instances: dict = {}
         self.notifier = notifier  # async callable(owner_id, text)
@@ -351,13 +349,6 @@ class UserbotManager:
         self._backoff_max = backoff_max
         self._supervisor_interval = supervisor_interval
         self._supervisor_task = None
-        # Sharding: this manager restores/runs only the accounts whose
-        # owner_id maps to shard_index. The defaults reproduce the original
-        # single-process behaviour exactly (one shard owns everything), so
-        # existing callers and the unit tests are unaffected.
-        self.shard_index = max(0, int(shard_index))
-        self.shard_count = max(1, int(shard_count))
-        self.plan = ShardPlan(self.shard_count, shard_map)
 
     def set_notifier(self, fn):
         self.notifier = fn
@@ -474,13 +465,6 @@ class UserbotManager:
         for row in self.db.all_accounts():
             owner_id = row["owner_id"]
             if owner_id in self.instances:
-                continue
-            # Sharded: skip accounts another process owns. A Telethon client
-            # must never be opened twice on the same session file — the two
-            # processes would fight over the auth key and Telegram would
-            # revoke it, so this filter is a correctness gate, not just an
-            # optimisation.
-            if not self.plan.owns(owner_id, self.shard_index):
                 continue
             session = row["session_file"] or session_path_for(owner_id)
             api_id = row["api_id"] or None

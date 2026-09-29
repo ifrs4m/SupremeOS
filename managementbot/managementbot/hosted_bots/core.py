@@ -317,22 +317,14 @@ def tenant_delay(owner_id) -> float:
     return max(0.0, float(TENANT_DELAYS.get(owner_id, 0.0) or 0.0))
 
 
-async def flood_safe(coro_factory, retry_delay: float = None, pace=None,
-                     log=None):
+async def flood_safe(coro_factory, retry_delay: float = None):
     """Call an awaitable factory, handling flood/timed out/network errors
     the same way every loop does. Flood waits are honored up to a cap
     (rate-aware backoff) so short waits aren't immediately retried — but a
-    long flood never freezes a loop forever.
-
-    ``pace`` overrides the post-success cooperative yield. Passing an explicit
-    value matters because the caller used to sleep *again* after this returned,
-    which silently multiplied any configured delay (see ``_nc_worker``).
-
-    Returns True on success, False on a handled failure.
-    """
+    long flood never freezes a loop forever."""
     try:
         await coro_factory()
-        await asyncio.sleep(_sleep_gate() if pace is None else pace)
+        await asyncio.sleep(_sleep_gate())
         return True
     except asyncio.CancelledError:
         raise
@@ -342,13 +334,7 @@ async def flood_safe(coro_factory, retry_delay: float = None, pace=None,
     except (TimedOut, NetworkError):
         await asyncio.sleep(0)
         return False
-    except Exception as e:
-        # Previously swallowed with a bare `return False`. That is how a
-        # permanently failing NC worker (bot demoted, chat deleted, bad title)
-        # looked identical to a healthy one: no log line, no status change,
-        # just no progress. Surface it instead.
-        if log is not None:
-            log.info("flood_safe handled error: %s: %s", type(e).__name__, e)
+    except Exception:
         await asyncio.sleep(0)
         return False
 
@@ -463,37 +449,19 @@ def _get_nc_workers_for(owner_id):
 
 async def _nc_worker(owner_id, chat_id, frames, delay=0.0):
     """Worker that cycles frames and applies them to every tenant bot.
-
-    Frames is a list of title strings. The worker updates its metadata dict so
-    a status command can display progress to users.
-
-    Pacing: exactly ONE cooperative yield per API call, and by default that
-    yield is zero — NC runs at whatever speed Telegram accepts, with no
-    artificial ceiling. The previous version slept three times per title
-    change (once inside ``flood_safe``, once per bot, once per frame), so any
-    delay an operator configured was silently applied 3x, and even at delay=0
-    it burned three event-loop round-trips per rename.
-
-    The only thing that slows this loop down is *failure*. A worker whose bot
-    was demoted or whose chat was deleted used to spin at full API speed
-    forever, which is the fastest way to lose an account to flood control. The
-    backoff below fires solely on consecutive failures and resets to zero on
-    the first success, so it never throttles a healthy worker.
+    Frames is a list of title strings. This worker never sleeps long — it
+    yields cooperatively and uses core.flood_safe for API calls.
+    The worker updates its metadata dict so a status command can display
+    progress to users.
     """
     log = get_logger("supreme.hosted.ncworker")
     i = 0
-    failures = 0
     workers = _get_nc_workers_for(owner_id)
     meta = workers.get(chat_id) or {}
-
-    def pace():
-        # Single authoritative pacing value for this owner/worker.
-        return delay or tenant_delay(owner_id)
-
     try:
         while True:
             if not frames:
-                await asyncio.sleep(pace() or 1.0)
+                await asyncio.sleep(delay or tenant_delay(owner_id))
                 continue
             title = frames[i % len(frames)]
             # update progress index in the worker metadata
@@ -504,39 +472,21 @@ async def _nc_worker(owner_id, chat_id, frames, delay=0.0):
                 pass
             bots = tenant_bots(owner_id)
             if not bots:
-                # No bots to act on. This is an idle wait, not pacing, so it
-                # must not be zero — otherwise the worker hot-spins a full
-                # core while the tenant has nothing hosted.
-                await asyncio.sleep(max(pace(), 1.0))
+                # no bots; sleep briefly and retry
+                await asyncio.sleep(delay or tenant_delay(owner_id))
                 continue
-
-            ok_any = False
             for b in bots:
-                async def _set(bot=b):
-                    await bot.set_chat_title(chat_id, title)
-                if await flood_safe(_set, pace=pace(), log=log):
-                    ok_any = True
-
-            if ok_any:
-                failures = 0
-            else:
-                failures += 1
-                # Bounded exponential backoff, failure-only: 1s -> 60s cap.
-                backoff = min(60.0, 2 ** min(failures, 6))
-                if failures in (1, 5, 20) or failures % 60 == 0:
-                    log.info("nc worker owner=%s chat=%s failing (%d in a row); "
-                             "backing off %.1fs. Check bot admin rights / "
-                             "title length.", owner_id, chat_id, failures,
-                             backoff)
                 try:
-                    meta['errors'] = failures
-                    meta['last_error'] = datetime.now().timestamp()
-                except Exception:
-                    pass
-                await asyncio.sleep(backoff)
-                continue
-
+                    async def _set():
+                        await b.set_chat_title(chat_id, title)
+                    await flood_safe(_set)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    log.info("nc worker set title failed: %s", e)
+                await asyncio.sleep(delay or tenant_delay(owner_id))
             i += 1
+            await asyncio.sleep(delay or tenant_delay(owner_id))
     except asyncio.CancelledError:
         log.info("nc worker cancelled owner=%s chat=%s", owner_id, chat_id)
         # cleanup worker entry

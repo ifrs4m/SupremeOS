@@ -1,57 +1,100 @@
 #!/usr/bin/env python3
-"""SUPREME-UB entry point — process supervisor.
+"""SUPREME-UB: multi-user userbot platform entry point.
 
-    py supreme.py                 (Windows)
-    python3 supreme.py            (Linux / Azure)
+ONE process, MANY TelegramClient instances:
 
-Two topologies
---------------
-**sharded** (default, ``SUPREME_MODE=auto`` or ``sharded``)::
+    setup logging/dirs
+    open database
+    UserbotManager (restores EVERY registered account session)
+    ManagementBot (login/OTP/2FA/status/control via Telegram)
+    supervisor (per-account reconnect with bounded backoff)
 
-    supreme.py  (supervisor — spawns, monitors, restarts; no Telegram work)
-      ├─ shard.worker --role host --shard 0..N-1   polling bots, 1 loop each
-      ├─ shard.worker --role ub   --shard 0..M-1   MTProto accounts
-      └─ shard.worker --role lead                  management bot + proxies
-
-Each process has its own asyncio event loop and therefore its own core.
-That is the whole point: Python runs bytecode on one thread at a time, so
-the old single-process layout could only ever use ~1 of an 8-vCPU VM, and
-any CPU-heavy work (MTProto AES on an upload, HPACK framing on a Bot API
-call) blocked every other bot's reply until it finished.
-
-**single** (``SUPREME_MODE=single``) runs the original in-process topology
-— management bot, hosted bots and userbots all on one loop. Kept for
-debugging and for small deployments; it is what the code did before
-sharding, byte for byte.
-
-Shard sizing is automatic (see ``shard.topology.default_shard_counts``) and
-overridable with ``SUPREME_SHARD_COUNT`` / ``SUPREME_UB_SHARDS``.
-
-Environment
------------
-    SUPREME_MODE            auto | sharded | single     (default auto)
-    SUPREME_SHARD_COUNT     hosted-bot processes        (default: sized to CPU)
-    SUPREME_UB_SHARDS       userbot processes           (default: sized to CPU)
-    SUPREME_SHARD_MAP       "owner:shard,..." manual rebalance
-    SUPREME_SKIP_BOT        true -> lead runs without the management bot
-    SUPREME_SHARD_WAIT      seconds the lead waits for shards (default 90)
+Run:  py supreme.py
 """
+import asyncio
 import logging
 import os
 import sys
-import time
 
-# Anchor every relative path (sessions/, data/, .env, state/, logs/) to the
+# Anchor every relative path (sessions/, data/, .env, logs/, ...) to the
 # project root, no matter which directory the script is launched from.
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
-if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from config import config                              # noqa: E402
-from shard import registry                             # noqa: E402
-from shard.topology import default_shard_counts        # noqa: E402
+from config import config
+from database import Database
+from ffmpeg import ffmpeg_available
+from logger import get_logger, setup_logging
+from management_bot import ManagementBot
+from session_manager import ensure_dirs
+from userbot_manager import UserbotManager
+from bot_hosting import BotHostManager
 
-logger = logging.getLogger("supreme.main")
+logger = get_logger("supreme.main")
+
+PIDFILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       "supreme.pid")
+
+
+def _pid_alive(pid: int) -> bool:
+    """Windows-safe existence probe (os.kill(pid, 0) is broken on win32)."""
+    import ctypes
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    h = ctypes.windll.kernel32.OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if h:
+        ctypes.windll.kernel32.CloseHandle(h)
+        return True
+    return ctypes.windll.kernel32.GetLastError() == 5  # exists, access denied
+
+
+def acquire_single_instance() -> bool:
+    """Refuse to start while another instance is running.
+
+    Atomic (O_CREAT|O_EXCL) so two processes started at the exact same
+    moment can never both pass. Two pollers on the same bot token split
+    Telegram updates between themselves, which breaks login flows and
+    commands.
+    """
+    for _attempt in range(2):
+        try:
+            fd = os.open(PIDFILE,
+                         os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
+            return True
+        except FileExistsError:
+            try:
+                with open(PIDFILE, encoding="utf-8") as f:
+                    raw = f.read().strip()
+            except OSError:
+                raw = ""
+            if raw.lstrip("-").isdigit():
+                old = int(raw)
+                if old != os.getpid() and _pid_alive(old):
+                    print(f"[SUPREME] Already running (PID {old}). "
+                          f"Stop that instance first, then start again.")
+                    return False
+            # stale lockfile -> remove and retry once
+            try:
+                os.remove(PIDFILE)
+            except OSError:
+                pass
+            continue
+        except OSError:
+            return True  # cannot create lockfile; proceed anyway
+    print("[SUPREME] Could not acquire the single-instance lock.")
+    return False
+
+
+def release_single_instance():
+    try:
+        if os.path.exists(PIDFILE):
+            with open(PIDFILE, encoding="utf-8") as f:
+                raw = f.read().strip()
+            if raw == str(os.getpid()):
+                os.remove(PIDFILE)
+    except OSError:
+        pass
 
 
 def banner():
@@ -59,126 +102,25 @@ def banner():
         "███████╗██╗   ██╗██████╗ ██████╗ ███████╗███╗   ███╗███████╗",
         "██╔════╝██║   ██║██╔══██╗██╔══██╗██╔════╝████╗ ████║██╔════╝",
         "███████╗██║   ██║██████╔╝██████╔╝█████╗  ██╔████╔██║█████╗  ",
-        "╚════██║██║   ██║██╔═══╝ ██╔══██╗██╔══╝  ██║╚██╝╚██║██╔══╝  ",
-        "███████║██████╔╝██║     ██║  ██║███████╗██║ ╚═╝ ██║███████╗",
-        "╚══════╝ ╚═════╝ ╚═╝     ╚═╝  ╚═╝╚══════╝╚═╝     ╚═╝╚══════╝",
+        "╚════██║██║   ██║██╔═══╝ ██╔══██ ██╔══╝  ██║╚██╔╝██║██╔══╝  ",
+        "███████║╚██████╔╝██║     ██   ██ ███████╗██║ ╚═╝ ██║███████╗",
+        "╚══════╝ ╚═════╝ ╚═╝     ╚═════╝ ╚══════╝╚═╝     ╚═╝╚══════╝",
     ]
     for line in lines:
         print(f"\033[96m{line}\033[0m")
     print("\033[93mMulti-user userbot platform — one bot, many accounts\033[0m\n")
 
 
-# ---------------------------------------------------------------------- #
-# mode resolution
-# ---------------------------------------------------------------------- #
-def resolve_mode() -> str:
-    """``sharded`` or ``single``.
-
-    ``auto`` picks sharded unless the operator pinned every shard count to
-    1, in which case spawning 3 processes to do what 1 can is pure overhead.
-    """
-    mode = (os.getenv("SUPREME_MODE", "auto") or "auto").strip().lower()
-    if mode in ("sharded", "shard", "multi"):
-        return "sharded"
-    if mode in ("single", "legacy", "inprocess", "in-process"):
-        return "single"
-
-    host = os.getenv("SUPREME_SHARD_COUNT")
-    ub = os.getenv("SUPREME_UB_SHARDS")
-    if host is not None or ub is not None:
-        try:
-            if int(host or 1) <= 1 and int(ub or 1) <= 1:
-                return "single"
-        except ValueError:
-            pass
-    return "sharded"
-
-
-def apply_default_sizing() -> tuple:
-    """Export computed shard counts so children see the same numbers.
-
-    Workers read the environment (for ``SUPREME_SHARD_MAP`` and the plan),
-    and the lead derives its routing table from the same values. Computing
-    once here and exporting removes any chance of the supervisor and a
-    worker disagreeing about how many shards exist — which would silently
-    strand a tenant on a shard nobody polls.
-    """
-    host_default, ub_default = default_shard_counts()
-    host = int(os.getenv("SUPREME_SHARD_COUNT") or host_default)
-    ub = int(os.getenv("SUPREME_UB_SHARDS") or ub_default)
-    host, ub = max(1, host), max(1, ub)
-    os.environ["SUPREME_SHARD_COUNT"] = str(host)
-    os.environ["SUPREME_UB_SHARDS"] = str(ub)
-    return host, ub
-
-
-# ---------------------------------------------------------------------- #
-# sharded topology
-# ---------------------------------------------------------------------- #
-def run_sharded() -> int:
-    from runtime import InstanceLock, setup_shard_logging
-    from shard.supervisor import Supervisor, install_signal_handlers
-
-    n_host, n_ub = apply_default_sizing()
-    setup_shard_logging("supervisor")
-
-    lock = InstanceLock("supervisor")
-    if not lock.acquire():
-        print("[SUPREME] A supervisor is already running. Stop it first.")
-        return 1
-
-    sup = Supervisor(run_lead=not _skip_bot())
-    try:
-        logger.info("topology: %d host shard(s) + %d userbot shard(s) + %s",
-                    n_host, n_ub, "lead" if sup.run_lead else "no lead")
-        logger.info("shard plan: %s", sup.plan.describe())
-        sup.prepare()
-        sup.start_workers()
-        return sup.supervise()
-    except KeyboardInterrupt:
-        print("\nBye.")
-        return 0
-    finally:
-        sup.shutdown()
-        lock.release()
-
-
-def _skip_bot() -> bool:
-    return (os.getenv("SUPREME_SKIP_BOT", "") or "").strip().lower() == "true"
-
-
-# ---------------------------------------------------------------------- #
-# single-process topology (the pre-sharding behaviour)
-# ---------------------------------------------------------------------- #
-async def main() -> int:
-    """Run the whole platform in one process on one event loop.
-
-    Retained for debugging and small deployments. Everything here is the
-    original flow: database -> userbot manager -> management bot ->
-    supervisor loop -> hosted bots.
-    """
-    import asyncio
-
-    import runtime
-    from database import Database
-    from ffmpeg import ffmpeg_available
-    from logger import setup_logging
-    from management_bot import ManagementBot
-    from session_manager import ensure_dirs
-    from userbot_manager import UserbotManager
-    from bot_hosting import BotHostManager
-
+async def main():
     setup_logging()
-    runtime.install_event_loop_policy()
     config.validate()
     ensure_dirs()
     config.ensure_dirs()
     banner()
 
-    ffmpeg_available()          # init once; shared by every instance
+    ffmpeg_available()  # init once; shared by every instance
 
     db = Database()
-    runtime.apply_multiprocess_pragmas(db._conn)
 
     manager = UserbotManager(db)
     host = BotHostManager(db=db)
@@ -186,50 +128,38 @@ async def main() -> int:
     manager.set_notifier(mgmt.notify)
 
     await manager.restore_accounts()
-    if _skip_bot():
-        logger.info("SUPREME_SKIP_BOT=true — management bot not started "
-                    "(headless mode)")
+    if config.SUPREME_SKIP_BOT:
+        logger.info("SUPREME_SKIP_BOT=true — management bot not started (headless mode)")
     else:
         await mgmt.start()
     await manager.start_supervisor()
 
-    await host.start_all()      # tenant-hosted polling bots
+    await host.start_all()   # tenant-hosted polling bots (allowed_updates)
 
-    logger.info("SUPREME online (single process) — %d accounts managed, "
-                "%d hosted bots", len(manager.instances), len(host.apps))
+    logger.info("SUPREME online — %d accounts managed, %d hosted bots",
+                len(manager.instances), len(host.apps))
     try:
-        code = await mgmt.wait_until_stopped()
+        await mgmt.wait_until_stopped()
     finally:
         await host.stop_all()
         await mgmt.stop()
         await manager.shutdown()
-        # The AI path keeps one shared aiohttp session per process; closing it
-        # here is what stops aiohttp logging "Unclosed client session" on the
-        # way out.
-        try:
-            from hosted_bots.ai import close_ai_session
-            await close_ai_session()
-        except Exception as e:
-            logger.debug("AI session close failed: %s", e)
         db.close()
         logger.info("SUPREME shut down cleanly")
-    return 1 if getattr(mgmt, "restart_requested", False) else int(code or 0)
+    return 1 if getattr(mgmt, "restart_requested", False) else 0
 
 
-def run_single() -> int:
-    """Single-process entry with the original crash-restart supervisor."""
-    import asyncio
+if __name__ == "__main__":
+    import os
+    import time
 
-    from runtime import InstanceLock, setup_shard_logging
-    setup_shard_logging("single")
-    banner()
+    if not acquire_single_instance():
+        sys.exit(1)
 
-    lock = InstanceLock("supreme")
-    if not lock.acquire():
-        print("[SUPREME] Already running. Stop that instance first, "
-              "then start again.")
-        return 1
-
+    # Process supervisor: any unexpected crash (network outage, updater death,
+    # uncaught exception) restarts main() in-process with bounded backoff, so
+    # the platform heals itself instead of going offline until a human
+    # restarts it. (os.execv is unreliable on Windows — never use it here.)
     attempt = 0
     try:
         while True:
@@ -242,25 +172,17 @@ def run_single() -> int:
             except SystemExit as e:
                 if e.code in (0, None):
                     break
-                logger.exception("Exited with code %s", e.code)
+                logging.getLogger("supreme.main").exception("Exited with code %s", e.code)
                 code = e.code if isinstance(e.code, int) else 1
             except Exception as e:
-                logger.exception("Fatal error: %s", e)
+                logging.getLogger("supreme.main").exception("Fatal error: %s", e)
                 code = 1
             if code in (0, None):
-                break                       # clean shutdown (Ctrl+C / stop)
+                break                              # clean shutdown (Ctrl+C / stop)
             attempt += 1
             backoff = min(5 * attempt, 60)
-            logger.warning("Restarting in %ds (attempt %d)", backoff, attempt)
+            logging.getLogger("supreme.main").warning(
+                "Restarting in %ds (attempt %d)", backoff, attempt)
             time.sleep(backoff)
     finally:
-        lock.release()
-    return 0
-
-
-if __name__ == "__main__":
-    config.validate()
-    mode = resolve_mode()
-    if mode == "single":
-        sys.exit(run_single())
-    sys.exit(run_sharded())
+        release_single_instance()

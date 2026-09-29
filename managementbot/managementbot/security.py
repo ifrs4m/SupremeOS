@@ -2,13 +2,7 @@ import re
 
 from config import config
 
-# Redaction must be MORE permissive than validation, never less. The hosting
-# paths (bot_hosting.TOKEN_RE, shard/topology.TOKEN_RE, bot_creator.TOKEN_RE)
-# all accept \d{5,12} bot ids; this used to require \d{6,12}, so a token whose
-# bot id happened to be 5 digits was accepted for hosting but silently NOT
-# redacted — it would land in supreme.log in full. The lower bound is now 4
-# and there is no upper bound, so any future bot-id length stays covered.
-_TOKEN_RE = re.compile(r"\d{4,}:[A-Za-z0-9_-]{20,}")
+_TOKEN_RE = re.compile(r"\d{6,12}:[A-Za-z0-9_-]{20,}")
 _HASH_RE = re.compile(r"[a-f0-9]{32}")
 _PHONE_RE = re.compile(r"\+?\d{10,15}")
 _SESSION_RE = re.compile(r"(?i)(otp|password|code|session|token|hash)\s*[=:]\s*\S+")

@@ -531,17 +531,6 @@ class FakeHost:
     def tenant_bot_list(self, owner_id):
         return [b for b in self.bots if b["owner"] == owner_id]
 
-    def tenant_bot_count(self, owner_id):
-        return len(self.tenant_bot_list(owner_id))
-
-    def tenant_task_summary(self, owner_id):
-        """Mirrors BotHostManager.tenant_task_summary, which is what the
-        management bot now calls instead of reading hosted_bots.core directly
-        (that dict is empty in the lead process under sharding). A test double
-        that lacks it hides the very routing these views depend on."""
-        from hosted_bots import core
-        return list(core.tenant_task_summary(owner_id))
-
     def find_bot(self, bot_ref):
         for b in self.bots:
             if (b.get("username") or "") == bot_ref \
