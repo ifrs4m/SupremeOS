@@ -1,0 +1,92 @@
+# =====================================================================
+#  SECRETS — NEVER COMMIT
+# =====================================================================
+# A committed .session file is a full Telegram account takeover: it holds
+# the auth key, so no OTP or password is needed to use it. A committed bot
+# token is full control of that bot. Rotate anything already pushed BEFORE
+# cleaning history — see REVIEW.md section C2.
+.env
+.env.*
+!.env.example
+*.session
+*.session-journal
+sessions/
+cookies.txt
+*cookies*.txt
+sudo_users.json
+cloned_bots.json
+extra_bots.txt
+tenant_photos.json
+abuse_phrases.local.json
+
+# Telegram Bot API server credentials / state
+botapi/data/
+botapi/telegram-bot-api
+botapi/telegram-bot-api.exe
+
+# =====================================================================
+#  DATABASES  (users, accounts, 2FA, activation codes, audit log)
+# =====================================================================
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+data/
+
+# =====================================================================
+#  RUNTIME STATE / CACHES / MEDIA
+# =====================================================================
+state/
+logs/
+*.log
+deploy.log
+deploy.err
+*.pid
+temp/
+igl_cache/
+song_cache/
+mreply_pools/
+ffmpeg/
+ffmpeg.exe
+*.mp4
+*.mp3
+*.m4a
+*.webm
+*.opus
+*.webp
+*.png.tmp
+
+# =====================================================================
+#  PYTHON
+# =====================================================================
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# =====================================================================
+#  OS / EDITOR
+# =====================================================================
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+
+# =====================================================================
+#  Benchmarks (kept: they are the evidence behind REVIEW.md's numbers)
+#  but their venv is not.
+# =====================================================================
+.bench-venv/
