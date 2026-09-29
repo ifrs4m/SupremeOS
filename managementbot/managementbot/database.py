@@ -7,7 +7,15 @@ from config import config
 
 
 class Database:
-    """SQLite persistence. Single connection + lock (app is single-process)."""
+    """SQLite persistence shared by every process.
+
+    One connection guarded by a lock per process; with sharding there are now
+    several processes on the same file, so the connection is configured for
+    that up front (see ``runtime.apply_multiprocess_pragmas``). Previously the
+    caller had to remember to apply those pragmas after constructing this —
+    any code path that forgot got ``database is locked`` instead of a wait,
+    which is a failure that only shows up under concurrent writes.
+    """
 
     def __init__(self, path: str = None):
         self.path = Path(path or config.DATABASE_PATH)
@@ -15,8 +23,17 @@ class Database:
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
+        # Imported lazily: runtime imports Database inside a helper, so a
+        # module-level import here would be a cycle.
+        try:
+            from runtime import apply_multiprocess_pragmas
+            apply_multiprocess_pragmas(self._conn)
+        except Exception:
+            # Fall back to the two pragmas that matter most for correctness;
+            # never let a tuning failure stop the bot from starting.
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA busy_timeout=8000")
         self._init_schema()
 
     def _init_schema(self):

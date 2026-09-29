@@ -3,13 +3,41 @@ telethon==1.44.0
 python-telegram-bot==22.8
 python-dotenv==1.1.1
 yt-dlp>=2025.6.1
-httpx>=0.27.0
 aiohttp>=3.9.0
 Pillow>=10.0.0
 
+# httpx must carry the http2 extra: hosted_bots/app.py and management_bot.py
+# call `.http_version(...)`, and PTB raises RuntimeError("To use HTTP/2, PTB
+# must be installed via pip install python-telegram-bot[http2]") at build
+# time when `h2` is missing. A plain `httpx>=0.27.0` does NOT pull it in, so
+# a fresh `pip install -r requirements.txt` used to fail on startup and the
+# supervisor would restart forever.
+# Keep this even when running HTTP/1.1 (SUPREME_HTTP_VERSION=1.1): the import
+# guard fires on the builder call regardless of which version is selected.
+httpx[http2]>=0.27.0
+
+# ===== performance (the big one) =====
+# Telethon encrypts every MTProto chunk with AES-IGE. Without cryptg it falls
+# back to a pure-Python pyaes loop that runs ON THE EVENT LOOP THREAD:
+# measured 1023 ms to encrypt a 500 KB photo and ~17.8 s for a 9 MB song,
+# during which no other bot in the process can reply. With cryptg (Rust,
+# releases the GIL) the same work is 0.66 ms / 16 ms — roughly 1000x less
+# loop stall, and it parallelises across shards.
+# This is what fixes "latency jumps to 1000ms when something uploads".
+cryptg>=0.4.0
+
+# Faster JSON on hot paths (large getUpdates payloads, song metadata).
+orjson>=3.9.0 ; python_version >= "3.8"
+
+# ===== platform-specific =====
+# uvloop replaces the selector loop with libuv (2-4x faster socket churn,
+# which is most of what a polling bot does). No Windows wheel, so it is
+# marked linux-only; runtime.install_event_loop_policy() degrades gracefully
+# when it is absent.
+uvloop>=0.19.0 ; sys_platform == "linux"
+
 # ===== Legacy files only (ub-v2.py / hotleadbot.py extras) =====
 # Uncomment only if you still run the old standalone scripts.
-# Pillow>=10.0.0
 # numpy>=1.26.0
 # moviepy>=1.0.3
 # requests>=2.31.0
