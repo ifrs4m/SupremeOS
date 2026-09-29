@@ -362,18 +362,12 @@ class ManagementBot:
         # Slow/throttled networks (9s+ latency to api.telegram.org is
         # normal on this machine) kill the default 5s timeouts — raise
         # every timeout so replies and polling survive network stalls.
-        #
-        # HTTP version comes from config.HTTP_VERSION (default "1.1"); the
-        # previous hardcoded "2" cost ~60x more CPU per Bot API call because
-        # httpx implements HTTP/2 in pure Python. See hosted_bots/app.py for
-        # the measurement. Under sharding the lead process is the control
-        # plane, so keeping its loop cheap matters more than ever.
-        _hv = str(config.HTTP_VERSION or "1.1")
+        # Speed: HTTP/2 + concurrent updates close the MTProto gap.
         self.app = (ApplicationBuilder().token(config.BOT_TOKEN)
-                    .http_version(_hv)
-                    .get_updates_http_version(_hv)
-                    .connection_pool_size(config.CONNECTION_POOL_SIZE)
-                    .get_updates_connection_pool_size(config.GET_UPDATES_POOL_SIZE)
+                    .http_version("2")
+                    .get_updates_http_version("2")
+                    .connection_pool_size(32)
+                    .get_updates_connection_pool_size(16)
                     .concurrent_updates(True)
                     .connect_timeout(30)
                     .read_timeout(30)
@@ -2283,10 +2277,7 @@ class ManagementBot:
         lines = ["YOUR HOSTED BOTS", "",
                  f"📦 **Total hosted:** {total}",
                  f"🟢 **Active:** {active}    ⏹ **Stopped:** {stopped}"]
-        # Via self.host: this is the tenant's own dashboard, and reading
-        # core directly showed "0 active loops" in sharded mode because the
-        # loops live in the host shard process, not the lead.
-        tasks = self.host.tenant_task_summary(uid)
+        tasks = core.tenant_task_summary(uid)
         if tasks:
             lines.append(f"⚡ **Active loops:** {len(tasks)}")
         lines.append("")
@@ -2394,7 +2385,7 @@ class ManagementBot:
         label = f"@{uname}" if uname else str(bid or "?")
         ms = await self._measure_latency(ref)
         ms_txt = f"~{ms:.0f} ms" if ms is not None else "n/a"
-        tasks = self.host.tenant_task_summary(owner)
+        tasks = core.tenant_task_summary(owner)
         lines = [font3("MANAGE BOT"), "",
                  f"🤖 **{label}**",
                  f"🆔 ID: `{bid or '?'}`",
@@ -4086,25 +4077,6 @@ class ManagementBot:
             "⚠️ Keep these credentials private. This view is restricted "
             "to the main configured owner.")
 
-    def _hosted_task_summary(self, target: int) -> list:
-        """Active hosted loops for a tenant, from whichever process owns them.
-
-        ``self.host`` is a ``BotHostManager`` in single-process mode and a
-        ``RemoteBotHost`` in sharded mode; both expose ``tenant_task_summary``
-        with the same shape, so the diagnostics below read correctly either
-        way. The direct ``hosted_bots.core`` import this replaces only ever
-        saw the local process, which is empty in the lead.
-        """
-        try:
-            rows = self.host.tenant_task_summary(target)
-        except Exception:
-            return []
-        out = []
-        for row in rows or []:
-            if isinstance(row, (list, tuple)) and len(row) >= 3:
-                out.append((row[0], row[1], row[2]))
-        return out
-
     def _user_diag_text(self, target: int) -> str:
         s = self.manager.get_status(target)
         status = s.get("status", "not_connected")
@@ -4112,11 +4084,12 @@ class ManagementBot:
                 "starting": "⏳", "connecting": "⏳"}.get(status, "⚪")
         inst = self.manager.get_instance(target)
         ub_tasks = len(inst.tasks.active_keys()) if inst is not None else 0
-        # Must go through self.host, not hosted_bots.core directly: under
-        # sharding the loops live in a host shard process and core's dicts in
-        # the lead process are empty, so a direct read reported "0 hosted
-        # tasks" for a tenant whose NC was running at full speed.
-        host_tasks = self._hosted_task_summary(target)
+        host_tasks = []
+        try:
+            from hosted_bots import core as hb_core
+            host_tasks = hb_core.tenant_task_summary(target)
+        except Exception:
+            pass
         lines = [
             f"🩺 **USER DIAGNOSTICS** — `{target}`",
             "",
@@ -4144,7 +4117,11 @@ class ManagementBot:
         if keys:
             lines.append("Userbot:")
             lines.extend(f"• `{chat}` · `{feature}`" for chat, feature in keys)
-        hosted = self._hosted_task_summary(target)
+        try:
+            from hosted_bots import core as hb_core
+            hosted = hb_core.tenant_task_summary(target)
+        except Exception:
+            hosted = []
         if hosted:
             lines.append("\nHosted:")
             lines.extend(f"• `{feature}` · chat `{chat}` · {count}"
@@ -4378,19 +4355,11 @@ class ManagementBot:
     # GC Deploy — universal-owner codes to deploy another user's bots
     # ------------------------------------------------------------------ #
     def _gcdeploy_bot_count(self, owner_id: int) -> int:
-        """How many hosted bots a tenant has (owner_id 0 == whole fleet).
-
-        Routed through ``self.host`` like the diagnostics above: reading
-        ``hosted_bots.core`` here returned 0 for every tenant in sharded mode,
-        which made ``_gcdeploy_users`` build an empty list and the owner could
-        not generate a deploy code for anyone.
-        """
         try:
-            host = self.host
+            from hosted_bots import core as hb_core
             if owner_id == 0:
-                return sum(host.tenant_bot_count(oid)
-                           for oid in host.tenant_ids())
-            return host.tenant_bot_count(owner_id)
+                return len(hb_core.all_owned_bots())
+            return hb_core.tenant_bot_count(owner_id)
         except Exception:
             return 0
 

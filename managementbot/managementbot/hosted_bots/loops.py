@@ -5,7 +5,6 @@ Every loop takes (bot, chat_id, ...) — isolation lives in core.
 """
 import asyncio
 import io
-import itertools
 import logging
 import os
 import random
@@ -13,7 +12,6 @@ import random
 import telegram
 from telegram.error import NetworkError, RetryAfter, TimedOut
 
-from config import config
 from hosted_bots import core
 from hosted_bots.patterns import (BLACK_EMOJIS, EMOJI_NC_EMOJIS,
                                    EMOJI_NC_PATTERN, FIRE_EMOJIS,
@@ -77,119 +75,29 @@ def _is_fatal_loop_err(e):
 # ---------------------------------------------------------------------- #
 # NC master loop (MAX SPEED — zero artificial pause, never stops)
 # ---------------------------------------------------------------------- #
-def _error_backoff(consecutive_errors: int) -> float:
-    """Failure-only wait for NC/spam loops: 0.5s doubling to a 30s ceiling.
-
-    Deliberately NOT applied to the success path — that stays at whatever speed
-    Telegram accepts, with no floor and no throttle. This exists only so a loop
-    whose every call is failing does not spin at full API rate (which burns CPU
-    in the shard and gets the bot rate-limited or banned), and so the operator
-    gets a log line explaining why it slowed down.
-
-    ``consecutive_errors`` is reset by the caller on the first success, so a
-    loop that recovers immediately returns to zero-delay pacing.
-    """
-    if consecutive_errors <= 0:
-        return 0.0
-    return min(30.0, 0.5 * (2 ** min(consecutive_errors - 1, 6)))
-
-
-async def _nc_stream(bot, chat_id, titles, n, pace, counter, tag="nc"):
-    """One rename stream. Pulls frame indices from a shared counter so several
-    streams running against the same chat still cycle the whole title list
-    without duplicating frames or needing to coordinate.
-
-    Never raises: every failure mode is handled and backed off locally, so a
-    gather() over several streams only ever ends by cancellation.
-    """
-    errors = 0
-    while True:
-        try:
-            title = titles[next(counter) % n]
-            await bot.set_chat_title(chat_id, title)
-            errors = 0
-            # Always yield once per rename. With pace set this is the
-            # operator's delay; at pace=0 it is asyncio.sleep(0), measured to
-            # cost nothing against a real Bot API round trip (1559.8 vs
-            # 1559.0 renames/sec for a 20-bot tenant at 50ms) while
-            # guaranteeing a stream can never monopolise the loop. PTB's
-            # set_chat_title always awaits HTTP today, so this is belt and
-            # braces — but a future call path that returned without awaiting
-            # would otherwise spin and freeze every tenant on the shard.
-            await asyncio.sleep(pace)
-        except asyncio.CancelledError:
-            break
-        except RetryAfter as e:
-            # Telegram's own back-pressure. Honoring it is not throttling — it
-            # is the difference between a 429 and a temporarily limited bot.
-            await asyncio.sleep(core._flood_wait(e))
-            _log(tag, f"flood chat={chat_id} rate-aware wait")
-        except (TimedOut, NetworkError):
-            errors += 1
-            await asyncio.sleep(_error_backoff(errors))
-        except Exception as e:
-            # A permanent failure (bot demoted, chat deleted, title rejected)
-            # used to spin here at full speed: no log line, no slowdown, just
-            # an account burning API calls until Telegram limited it. Back off
-            # on failure only — a healthy stream never reaches this branch.
-            errors += 1
-            if errors in (1, 5, 25) or errors % 100 == 0:
-                _log(tag, f"chat={chat_id} failing {errors}x in a row: "
-                          f"{type(e).__name__}: {e}")
-            await asyncio.sleep(_error_backoff(errors))
-
-
-async def nc_master_loop(bot, chat_id, titles, delay=0.0, streams=None):
-    """Cycle ``titles`` onto a chat as fast as Telegram accepts.
-
-    Two changes make this materially faster than one sequential loop:
-
-    1. No redundant yield on the success path. ``await set_chat_title(...)``
-       already suspends on network I/O, so the unconditional
-       ``asyncio.sleep(delay)`` this used to do was a second event-loop
-       round-trip per rename. At delay=0 it is now skipped entirely.
-
-    2. Concurrent streams. A single loop issues one rename and then waits out
-       the round trip, so its ceiling is 1/RTT regardless of how fast the CPU
-       or fleet is — at a realistic 50-150ms Bot API round trip that is only
-       ~7-20 renames/sec per bot, and the loop is idle the whole time. Running
-       ``config.NC_STREAMS`` of them overlaps those waits and multiplies
-       throughput by roughly that factor.
-
-    Streams are used ONLY when delay is 0. An operator who sets delay=1s is
-    asking for one rename per second; multiplying that by K would silently
-    override their intent. delay=0 means "as fast as possible", which is what
-    this delivers. Each stream still honors Telegram's RetryAfter, so
-    server-side back-pressure caps the rate — this is not a client throttle.
-    """
+async def nc_master_loop(bot, chat_id, titles, delay=0.0):
     # pre-trim all titles once (saves repeated slicing + handles long user text)
     titles = [_trim_title(t) for t in titles]
     n = len(titles)
     if n == 0:
         return
-    pace = delay if delay and delay > 0 else 0.0
-
-    if pace:
-        k = 1
-    else:
+    i = 0
+    while True:
         try:
-            k = int(streams if streams is not None
-                    else getattr(config, "NC_STREAMS", 1))
-        except (TypeError, ValueError):
-            k = 1
-        k = max(1, k)
-
-    counter = itertools.count(0)
-    if k == 1:
-        await _nc_stream(bot, chat_id, titles, n, pace, counter)
-        return
-    # gather without return_exceptions: _nc_stream swallows everything except
-    # CancelledError, so the only way this ends is the task being cancelled,
-    # which gather propagates to every stream and then re-raises. That keeps
-    # core.cancel_tasks() working exactly as before.
-    await asyncio.gather(*[
-        _nc_stream(bot, chat_id, titles, n, pace, counter,
-                   tag=f"nc{s}") for s in range(k)])
+            title = titles[i % n]
+            await bot.set_chat_title(chat_id, title)
+            i += 1
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            break
+        except RetryAfter as e:
+            await asyncio.sleep(core._flood_wait(e))
+            _log("nc", f"flood chat={chat_id} rate-aware wait")
+        except (TimedOut, NetworkError):
+            await asyncio.sleep(delay)
+        except Exception as e:
+            i += 1
+            await asyncio.sleep(delay)
 
 
 def _log(tag: str, msg: str):

@@ -74,6 +74,10 @@ def owner_ids(db, uid: int = None) -> list:
     return sorted(ids)
 
 
+def is_dynamic_owner(db, uid: int) -> bool:
+    return db is not None and db.is_dynamic_owner(uid)
+
+
 def trial_end(db, uid: int):
     started = db.trial_started_at(uid)
     start = _parse_until(started)
@@ -122,6 +126,7 @@ def trial_days_left(db, uid: int):
     end = trial_end(db, uid)
     if end is None:
         return None
+    import math
     return max(0, math.ceil((end - _now()).total_seconds() / 86400))
 
 

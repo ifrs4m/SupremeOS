@@ -42,27 +42,45 @@ _configured = False
 
 
 def setup_logging():
-    """Configure logging for single-process mode.
-
-    This delegates to ``runtime.setup_shard_logging`` rather than configuring
-    handlers here, for two reasons:
-
-    1. **Non-blocking writes.** ``logging.FileHandler`` writes synchronously on
-       whatever thread logs — in single-process mode that is the event loop
-       thread, so a slow disk stalls every bot reply. The runtime path puts a
-       ``QueueHandler`` on the loop and drains it on a listener thread.
-    2. **No drift.** Two independent copies of the root-logging setup is how
-       ``ctx`` handling and the noisy-library levels quietly diverged before.
-       One code path means single mode and sharded mode behave identically,
-       which also makes a sharding bug reproducible without the supervisor.
-    """
     global _configured
     if _configured:
         return
     _configured = True
 
-    import runtime
-    runtime.setup_shard_logging("main")
+    # Windows consoles default to cp1252 and crash on Unicode (banner, emoji,
+    # non-ASCII log lines). Make both streams UTF-8 before anything is printed.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+    # Never emit a secondary "--- Logging error ---" traceback from handlers.
+    logging.raiseExceptions = False
+
+    root = logging.getLogger()
+    root.setLevel(getattr(logging, config.LOG_LEVEL, logging.INFO))
+    root.addFilter(UserContextFilter())
+
+    fmt = SafeFormatter(_FORMAT)
+
+    console = logging.StreamHandler(sys.stdout)
+    console.setFormatter(fmt)
+    root.addHandler(console)
+
+    log_file = Path(config.LOG_DIR) / "supreme.log"
+    try:
+        fh = logging.FileHandler(log_file, encoding="utf-8")
+        fh.setFormatter(fmt)
+        root.addHandler(fh)
+    except OSError:
+        pass
+
+    # Noisy libs
+    for noisy in ("httpx", "httpcore", "telegram._httputils", "telethon.network.mtprotosender",
+                  "moviepy", "PIL", "urllib3", "asyncio"):
+        logging.getLogger(noisy).setLevel(logging.ERROR)
 
 
 def get_logger(name: str = "supreme") -> logging.Logger:

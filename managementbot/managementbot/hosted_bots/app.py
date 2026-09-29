@@ -1,7 +1,5 @@
 """Build one tenant-hosted PTB Application (bbt.build_app port)."""
 import asyncio
-import contextvars
-import logging
 import re as _re
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
                           MessageHandler, PrefixHandler, filters)
@@ -13,8 +11,6 @@ _PREFIXES = ["!", ".", "?", "b!"]  # plus "/" via CommandHandler — b! is the
                                    # platform-owner alias (mirrors userbot s!);
                                    # a bot belonging to the sender is never a
                                    # b! target (own bot never triggers)
-
-logger = logging.getLogger("supreme.hosted.app")
 
 _DUR_RE = _re.compile(r"^\s*(\d+)\s*(s|m|min|h|hr|hour|d)?", _re.I)
 _COMMAND_RE = _re.compile(r"^\s*(?:[/!.?]|b!)\s*([A-Za-z][A-Za-z0-9_]*)\b",
@@ -89,167 +85,68 @@ def _strip_flag_args(args):
     return out
 
 
-class _NullMessage:
-    """Stand-in returned when output is suppressed.
-
-    Commands routinely chain ``msg = await message.reply_text(...)`` and then
-    ``await msg.edit_text(...)`` / ``msg.delete()``. Under ``-r`` nothing was
-    actually sent, so every one of those follow-ups must be a no-op rather
-    than an AttributeError — otherwise suppressing output would crash the
-    command that was asked to be quiet.
-    """
-    __slots__ = ("message_id", "chat_id", "text")
-
-    def __init__(self):
-        self.message_id = None
-        self.chat_id = None
-        self.text = ""
-
-    async def edit_text(self, *a, **k): return self
-    async def edit_caption(self, *a, **k): return self
-    async def edit(self, *a, **k): return self
-    async def edit_reply_markup(self, *a, **k): return self
-    async def delete(self, *a, **k): return self
+class _SilentMsg:
+    """Proxy that swallows ALL reply output (for -r)."""
+    def __init__(self, real=None): self._m = real
+    def __getattr__(self, i): return getattr(self._m, i)
     async def reply_text(self, *a, **k): return self
-    async def reply_photo(self, *a, **k): return self
     async def reply(self, *a, **k): return self
-    async def set_reaction(self, *a, **k): return True
-    async def pin(self, *a, **k): return True
-    async def forward(self, *a, **k): return self
+    async def edit(self, *a, **k): return self
+    async def edit_text(self, *a, **k): return self
+    async def delete(self, *a, **k): return self
 
 
-# asyncio keeps only a weak reference to a task, so a scheduled deletion with
-# no strong owner can be garbage collected before it fires — the message then
-# simply never gets deleted, with no error anywhere. Holding them here until
-# they complete is what makes `-t` reliable.
-_PENDING_DELETES: set = set()
+class _DMMsg:
+    """Proxy that redirects replies to owner DM (for -q)."""
+    def __init__(self, real, bot, uid):
+        self._m = real; self._bot = bot; self._uid = uid
+    def __getattr__(self, i): return getattr(self._m, i)
+    async def reply_text(self, text="", *a, **k):
+        try:
+            return await self._bot.send_message(self._uid, text, **k)
+        except Exception:
+            return _SilentMsg()
+    async def reply(self, *a, **k):
+        return await self.reply_text(*a, **k)
+    async def edit(self, *a, **k): return _SilentMsg()
+    async def edit_text(self, *a, **k): return _SilentMsg()
 
 
-class _OutputBot:
-    """Intercepts every reply a command produces, to implement -q / -r / -t.
+class _TimedMsg:
+    """Proxy that captures replies and schedules auto-deletion (for -t)."""
+    def __init__(self, real, secs):
+        self._m = real; self._s = secs; self._sent = []
+    def __getattr__(self, i): return getattr(self._m, i)
+    async def reply_text(self, *a, **k):
+        m = await self._m.reply_text(*a, **k)
+        if m is not None:
+            self._sent.append(m)
+        return m
+    async def reply(self, *a, **k):
+        return await self.reply_text(*a, **k)
+    async def edit(self, *a, **k): return await self._m.edit(*a, **k) if hasattr(self._m, 'edit') else _SilentMsg()
+    async def edit_text(self, *a, **k): return await self._m.edit_text(*a, **k) if hasattr(self._m, 'edit_text') else _SilentMsg()
+    async def delete(self, *a, **k): return await self._m.delete(*a, **k) if hasattr(self._m, 'delete') else _SilentMsg()
 
-    Why this and not a proxy Message
-    --------------------------------
-    PTB v20+ puts ``Message`` and ``Update`` behind ``__slots__`` and raises
-    ``AttributeError`` on any attribute write. The previous implementation did::
-
-        msg.text = clean                    # raises
-        update.message = _SilentMsg(msg)    # raises
-
-    both inside ``try: ... except Exception: pass``, so ``-q``/``-r``/``-t``
-    silently did nothing at all (verified against python-telegram-bot 22.8).
-
-    ``TelegramObject.set_bot()`` *is* a supported mutation point, and
-    ``Message.reply_text`` / ``reply_photo`` / ``edit_text`` / ``delete`` all
-    dispatch through ``self._bot``. Installing a proxy bot therefore captures
-    every outgoing reply without changing a single command's code.
-
-    Modes
-    -----
-    ``silent``  (-r)  swallow output entirely, return _NullMessage
-    ``dm``      (-q)  redirect text output to the tenant owner's DM
-    ``timed``   (-t)  deliver normally, capture the sent messages, delete
-                      them after the requested delay
-    """
-
-    def __init__(self, real, mode: str, dm_uid=None, delay: float = 0.0,
-                 chat_id=None):
-        self._real = real
-        self.mode = mode
-        self.dm_uid = dm_uid
-        self.delay = float(delay or 0.0)
-        self.chat_id = chat_id
-        self.sent = []
-
-    def __getattr__(self, name):
-        attr = getattr(self._real, name)
-        # Wrap every send_* so photo/sticker/document/audio replies honour
-        # the mode too — not just send_message.
-        if name.startswith("send_") and callable(attr):
-            return self._wrap(name, attr)
-        return attr
-
-    def _wrap(self, name, fn):
-        async def call(*args, **kwargs):
-            if self.mode == "silent":
-                return _NullMessage()
-            if self.mode == "dm":
-                if self.dm_uid is None:
-                    return _NullMessage()
-                # Redirecting to a DM means re-anchoring the send: the target
-                # becomes the owner and the group's reply_to/thread context no
-                # longer applies. Those keys must be *removed*, not just
-                # overridden — passing chat_id both positionally and in kwargs
-                # raises TypeError("got multiple values for argument"), which
-                # an earlier version of this did, silently, inside the except
-                # below.
-                _DROP = ("chat_id", "text", "caption", "reply_to_message_id",
-                         "reply_parameters", "message_thread_id",
-                         "disable_notification")
-                clean = {k: v for k, v in kwargs.items() if k not in _DROP}
-                body = (kwargs.get("text") or kwargs.get("caption")
-                        or (args[1] if len(args) > 1 else None)
-                        or f"[{name}]")
-                try:
-                    return await self._real.send_message(self.dm_uid, body,
-                                                         **clean)
-                except Exception as e:
-                    # Never swallow silently: a -q that quietly stops working
-                    # is exactly the failure mode this class replaced.
-                    logger.debug("-q redirect to owner %s failed: %s: %s",
-                                 self.dm_uid, type(e).__name__, e)
-                    return _NullMessage()
-            result = await fn(*args, **kwargs)
-            if result is not None and self.mode == "timed":
-                self.sent.append(result)
-            return result
-        return call
-
-    def schedule_cleanup(self):
-        """Delete everything captured under -t once the delay has elapsed."""
-        if self.mode != "timed" or self.delay <= 0:
-            return
-        targets = list(self.sent)
-        if not targets:
-            return
-
+    def _schedule(self):
         async def _do():
             try:
-                await asyncio.sleep(self.delay)
+                await asyncio.sleep(self._s)
             except asyncio.CancelledError:
                 return
-            await asyncio.gather(*(m.delete() for m in targets),
-                                 return_exceptions=True)
-
+            await asyncio.gather(
+                *(m.delete() for m in list(self._sent)),
+                return_exceptions=True)
         try:
-            task = asyncio.get_running_loop().create_task(_do())
+            asyncio.create_task(_do())
         except RuntimeError:
-            return                    # no loop — nothing can be scheduled
-        _PENDING_DELETES.add(task)
-        task.add_done_callback(_PENDING_DELETES.discard)
+            # no running event loop — nothing to schedule (best-effort)
+            pass
 
 
 def _has_hosted_flags(flags):
     return any((flags["delete"], flags["quiet"], flags["raw"],
                 flags["t_s"], flags["userbot_only"], flags["hosted_only"]))
-
-
-#: Cleaned command text (flags stripped) for the update currently being
-#: handled. Hosted commands overwhelmingly read ``context.args`` — which
-#: ``_dash`` strips successfully — but anything that needs the raw text
-#: without ``-q``/``-r``/``-t`` tokens can read it from here instead of
-#: trying (and failing) to assign to the immutable ``Message.text``.
-HOSTED_CLEAN_TEXT = contextvars.ContextVar("supreme_hosted_clean_text",
-                                           default=None)
-
-
-def clean_text(update) -> str:
-    """Command text with hosted flags removed, falling back to the original."""
-    value = HOSTED_CLEAN_TEXT.get()
-    if value is not None:
-        return value
-    msg = getattr(update, "effective_message", None)
-    return (getattr(msg, "text", "") or "") if msg is not None else ""
 
 
 def _dash(cb):
@@ -272,59 +169,36 @@ def _dash(cb):
             return
         if not _has_hosted_flags(f):
             return await cb(update, context)
-
-        # context.args IS mutable (CallbackContext declares __dict__), so
-        # flag-stripped arguments reach the command normally.
         try:
             if getattr(context, "args", None):
                 context.args = _strip_flag_args(context.args)
         except Exception:
             pass
-
-        real_bot = None
         try:
-            real_bot = msg.get_bot()
+            msg.text = clean
         except Exception:
-            real_bot = getattr(context, "bot", None)
-
+            pass
         if f["delete"]:
             try:
                 await msg.delete()
             except Exception:
                 pass
-
-        proxy = None
-        if real_bot is not None and (f["raw"] or f["quiet"] or f["t_s"]):
-            if f["raw"]:
-                mode = "silent"
-            elif f["quiet"]:
-                mode = "dm"
-            else:
-                mode = "timed"
-            proxy = _OutputBot(real_bot, mode,
-                               dm_uid=core.owner_for_context(context),
-                               delay=f["t_s"],
-                               chat_id=getattr(msg, "chat_id", None))
+        timed_proxy = None
+        if f["raw"] or f["quiet"]:
             try:
-                msg.set_bot(proxy)
+                update.message = _SilentMsg(msg)
             except Exception:
-                # set_bot is the supported mutation point, but if a future PTB
-                # locks it down we must still run the command — just without
-                # the output flag rather than swallowing it silently again.
-                logger.debug("could not install output proxy for %s", mode)
-                proxy = None
-
-        token = HOSTED_CLEAN_TEXT.set(clean)
-        try:
-            return await cb(update, context)
-        finally:
-            HOSTED_CLEAN_TEXT.reset(token)
-            if proxy is not None:
-                proxy.schedule_cleanup()
-                try:
-                    msg.set_bot(real_bot)
-                except Exception:
-                    pass
+                pass
+        elif f["t_s"]:
+            try:
+                timed_proxy = _TimedMsg(msg, f["t_s"])
+                update.message = timed_proxy
+            except Exception:
+                pass
+        result = await cb(update, context)
+        if timed_proxy is not None:
+            timed_proxy._schedule()
+        return result
     return wrapper
 
 
@@ -342,26 +216,16 @@ def build_app(token: str):
     All user commands work with / . ! ? prefixes.
     """
     # Slow/throttled networks: default 5s PTB timeouts fail constantly.
-    #
-    # HTTP version is configurable (config.HTTP_VERSION, default "1.1").
-    # The previous hardcoded "2" assumed HTTP/2 was faster; measured on the
-    # actual codec it is ~60x MORE CPU per Bot API call, because httpx
-    # implements HTTP/2 in pure Python (h2/hpack) and HPACK alone costs
-    # ~150 us against ~4 us for HTTP/1.1 header handling. That CPU is spent
-    # on the event-loop thread, i.e. it directly delays every other bot's
-    # reply. HTTP/2's real advantage — multiplexing many requests over one
-    # connection — does not apply here, since each bot owns its own httpx
-    # client. Set SUPREME_HTTP_VERSION=2 to switch back and A/B it.
-    _hv = str(config.HTTP_VERSION or "1.1")
+    # Speed: HTTP/2 + concurrent updates shave host/updates round trips.
     _b = Application.builder().token(token)
     if config.LOCAL_BOTAPI:
         _b = (_b.base_url(f"http://127.0.0.1:{config.BOTAPI_PORT}/bot")
                 .base_file_url(f"http://127.0.0.1:{config.BOTAPI_PORT}/file/bot")
                 .local_mode(True))
-    app = (_b.http_version(_hv)
-           .get_updates_http_version(_hv)
-           .connection_pool_size(config.CONNECTION_POOL_SIZE)
-           .get_updates_connection_pool_size(config.GET_UPDATES_POOL_SIZE)
+    app = (_b.http_version("2")
+           .get_updates_http_version("2")
+           .connection_pool_size(32)
+           .get_updates_connection_pool_size(16)
            .concurrent_updates(True)
            .connect_timeout(30).read_timeout(30).write_timeout(30)
            .pool_timeout(30)
@@ -482,10 +346,7 @@ def build_app(token: str):
         _reg(app, name, getattr(commands_misc, name))
 
     # Admin management
-    # NOTE: "admin" is deliberately NOT re-registered here — the Moderation
-    # loop above already registers it. Registering the same command twice
-    # adds two more dead entries to the group-0 handler scan that every
-    # incoming message walks before reaching the catch-all.
+    _reg(app, "admin", commands_misc.admin)
     _reg(app, "checkadmin", commands_misc.checkadmin)
     _reg(app, "connectos", commands_misc.connectos)
     _reg(app, "leaveall", commands_misc.leaveall)
