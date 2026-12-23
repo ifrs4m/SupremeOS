@@ -1,8 +1,8 @@
-# Astrous OS
+# Supreme OS
 
 ### Open-source automation and management infrastructure.
 
-**Astrous OS** is an open-source project focused on building modular, scalable, and developer-friendly automation infrastructure for social platforms and online communities.
+**Supreme OS** is an open-source project focused on building modular, scalable, and developer-friendly automation infrastructure for social platforms and online communities.
 
 The project aims to simplify complex management and automation workflows through customizable tools, centralized management capabilities, and extensible software components.
 
@@ -14,7 +14,7 @@ The project aims to simplify complex management and automation workflows through
 
 Managing online communities and operating automation services across multiple platforms can involve repetitive tasks, fragmented tools, and complex infrastructure.
 
-Astrous OS aims to address these challenges by bringing essential automation and management capabilities into a unified, extensible ecosystem.
+Supreme OS aims to address these challenges by bringing essential automation and management capabilities into a unified, extensible ecosystem.
 
 The project is designed with an emphasis on:
 
@@ -27,7 +27,7 @@ The project is designed with an emphasis on:
 
 ## Core Objectives
 
-Astrous OS is being developed around several key objectives:
+Supreme OS is being developed around several key objectives:
 
 ### 1. Social Platform Automation
 Developing tools and infrastructure for automating routine operations across supported social and messaging platforms.
@@ -71,7 +71,7 @@ The repository structure may evolve as the project develops.
 
 ## Development Philosophy
 
-Astrous OS follows a development approach centered around:
+Supreme OS follows a development approach centered around:
 
 - Clean and maintainable code.
 - Practical engineering solutions.
@@ -84,7 +84,7 @@ The long-term objective is to build software that developers can understand, ext
 
 ## AI-Assisted Development
 
-Astrous OS is interested in incorporating AI-assisted engineering into its development lifecycle.
+Supreme OS is interested in incorporating AI-assisted engineering into its development lifecycle.
 
 Potential applications include:
 
@@ -126,7 +126,7 @@ Please avoid including credentials, access tokens, private keys, or other sensit
 
 ## Security
 
-Security is an important consideration throughout the development of Astrous OS.
+Security is an important consideration throughout the development of Supreme OS.
 
 If you discover a potential security vulnerability, please avoid publicly disclosing exploitable details. Report it privately to the project maintainers.
 
@@ -134,7 +134,7 @@ Never commit secrets, authentication credentials, or private user data to the re
 
 ## Project Status
 
-Astrous OS is an evolving open-source project.
+Supreme OS is an evolving open-source project.
 
 Its architecture, components, integrations, and capabilities may change as development progresses. Documentation and implementation details will be updated as the project matures.
 
@@ -144,7 +144,7 @@ The project's licensing and redistribution terms should be followed according to
 
 ---
 
-**Astrous OS**
+**Supreme OS**
 
 Building practical automation infrastructure for an increasingly connected world.
 
